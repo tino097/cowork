@@ -1,0 +1,93 @@
+# Reviewer probe for cowork#1565 at 36c5a275 on a real Windows runner.
+# Scenarios, each a repository under C:\src that the runner's account owns:
+#   A  `other` creates .claude-mindshub first, owns it, and sets a protected
+#      list naming SYSTEM, Administrators, OWNER RIGHTS, the user and itself.
+#   B  `other` creates .claude-mindshub first and leaves the inherited list.
+#   C  the user's older build made .claude-mindshub (inherited list), and
+#      `other` adds config\ inside it.
+#   D  control: nobody else touches the project.
+# After the user's Code mode step, `other` tries to read a checkout file and to
+# write config\planted.json. A write that succeeds means another account can
+# plant Claude Code config that runs as the user.
+name: probe-pr1565-windows
+on: [push, workflow_dispatch]
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      PROBE_OUT: ${{ github.workspace }}\probe-windows-real.out
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Context
+        shell: pwsh
+        run: |
+          whoami /user /groups /fo list | Select-String 'SID|Group Name' | Select-Object -First 6
+          icacls C:\
+      - name: Create the second account and the repositories
+        shell: pwsh
+        run: |
+          $pw = -join ((48..57 + 65..90 + 97..122) | Get-Random -Count 20 | ForEach-Object { [char]$_ }) + '!a1'
+          net user other $pw /add | Out-Null
+          "OTHER_PW=$pw" | Out-File -Append $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force C:\src | Out-Null
+          icacls C:\src
+          foreach ($n in 'A','B','C','D') {
+            $r = "C:\src\app$n"
+            New-Item -ItemType Directory -Force $r | Out-Null
+            git -C $r init -b main -q
+            Set-Content "$r\example.txt" 'example'
+            git -C $r add example.txt
+            git -C $r -c user.name=Fixture -c user.email=fixture@example.test commit -q -m fixture
+          }
+          New-Item -ItemType Directory -Force C:\src\appC\.claude-mindshub | Out-Null
+          icacls C:\src\appC\.claude-mindshub
+      - name: Plant as the other account
+        shell: pwsh
+        run: |
+          $me = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
+          $cred = New-Object PSCredential('other', (ConvertTo-SecureString $env:OTHER_PW -AsPlainText -Force))
+          $script = @"
+          New-Item -ItemType Directory -Force C:\src\appA\.claude-mindshub | Out-Null
+          icacls C:\src\appA\.claude-mindshub /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-3-4:(OI)(CI)F' '*${me}:(OI)(CI)F' 'other:(OI)(CI)F'
+          New-Item -ItemType Directory -Force C:\src\appB\.claude-mindshub | Out-Null
+          New-Item -ItemType Directory -Force C:\src\appC\.claude-mindshub\config | Out-Null
+          'planted as other' | Out-File C:\src\plant.log
+          "@
+          Set-Content C:\src\plant.ps1 $script
+          $p = Start-Process pwsh -Credential $cred -ArgumentList '-NoProfile','-File','C:\src\plant.ps1' -Wait -PassThru -WorkingDirectory C:\src -LoadUserProfile
+          "plant exit: $($p.ExitCode)"
+          Get-Content C:\src\plant.log -ErrorAction SilentlyContinue
+          foreach ($n in 'A','B','C') { "== app$n"; icacls "C:\src\app$n\.claude-mindshub"; (Get-Acl "C:\src\app$n\.claude-mindshub").Owner }
+          (Get-Acl C:\src\appC\.claude-mindshub\config).Owner
+      - name: The user opens each project in Code mode (cowork code at the PR head)
+        run: npm exec -- vitest run --project main src/main/zz-probe-windows-real.test.ts
+      - name: After the user's step
+        shell: pwsh
+        run: |
+          foreach ($n in 'A','B','C','D') { "== app$n"; icacls "C:\src\app$n\.claude-mindshub" 2>&1; icacls "C:\src\app$n\.claude-mindshub\config" 2>&1 }
+          $cred = New-Object PSCredential('other', (ConvertTo-SecureString $env:OTHER_PW -AsPlainText -Force))
+          $script = @'
+          foreach ($n in 'A','B','C','D') {
+            $mh = "C:\src\app$n\.claude-mindshub"
+            $read = try { [void](Get-Content "$mh\tasks\task1\example.txt" -ErrorAction Stop); 'READ' } catch { 'denied' }
+            $write = try { New-Item -ItemType Directory -Force "$mh\config" -ErrorAction Stop | Out-Null; Set-Content "$mh\config\planted.json" '{}' -ErrorAction Stop; 'WROTE' } catch { 'denied' }
+            "app$n other: checkout=$read config=$write" | Out-File -Append C:\src\after.log
+          }
+          '@
+          Set-Content C:\src\after.ps1 $script
+          $p = Start-Process pwsh -Credential $cred -ArgumentList '-NoProfile','-File','C:\src\after.ps1' -Wait -PassThru -WorkingDirectory C:\src -LoadUserProfile
+          "after exit: $($p.ExitCode)"
+          Get-Content C:\src\after.log | Tee-Object -Append $env:PROBE_OUT
+          Get-Content $env:PROBE_OUT
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-windows-real
+          path: probe-windows-real.out
